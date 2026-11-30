@@ -99,9 +99,7 @@ const VIDEO_THUMB_SELECTOR =
 const CUSTOM_RULES_STYLE_ID = "ff-custom-rules-style";
 const GRAYSCALE_STYLE_ID = "ff-grayscale-style";
 const SETTINGS_VERSION_KEY = "settingsVersion";
-const TIMER_KEY = "timerSessions";
-const TIMER_MAX_TICK_MS = 2000;
-const TIMER_MEDIA_EVENTS = ["play", "pause", "ended", "timeupdate"];
+const TIMER_MEDIA_EVENTS = ["play", "pause", "ended", "emptied", "seeking"];
 const CURRENT_SETTINGS_VERSION = chrome.runtime.getManifest().version;
 const defaults = {
   globalEnabled: true,
@@ -187,6 +185,9 @@ const observer = new MutationObserver((mutations) => {
     mutation.addedNodes.forEach((node) => {
       if (node.nodeType === Node.ELEMENT_NODE) {
         pendingRoots.add(node);
+      } else if (node.nodeType === Node.TEXT_NODE && node.parentElement) {
+        // e.g. a duration badge filled in after its tile rendered
+        pendingRoots.add(node.parentElement);
       }
     });
   }
@@ -616,12 +617,18 @@ let timerLoaded = false;
 let timerIntervalId = 0;
 let timerWaiting = false;
 let timerBlocked = false;
+// Only a tab that saw the time run out lets the playing video finish.
+let timerSawRunning = false;
 let timerVideo = null;
-let timerNearEnd = false;
+let timerVideoLoop = false;
 let timerMinutes = null;
 
 function timerFeature(suffix) {
   return `${currentSiteId === "youtube" ? "YT" : "INSTA"}_TIMER_${suffix}`;
+}
+
+function timerKey() {
+  return `timerSession:${currentSiteId}`;
 }
 
 function isTimerOn() {
@@ -635,45 +642,60 @@ function getTimerRemainingMs() {
 }
 
 function localDay() {
-  return new Date().toLocaleDateString("en-CA");
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-function todaySession(all) {
-  const session = all?.[currentSiteId];
+function todaySession(session) {
   return session && session.day === localDay() ? session : null;
 }
 
+function timerContextLost() {
+  if (chrome.runtime?.id) return false;
+  window.clearInterval(timerIntervalId);
+  return true;
+}
+
+function timerStorageFailed() {
+  if (!chrome.runtime.lastError) return false;
+  console.warn("[FocusFilter] timer storage", chrome.runtime.lastError);
+  return true;
+}
+
 function loadTimer() {
-  chrome.storage.local.get(TIMER_KEY, (stored) => {
-    timerSession = todaySession(stored[TIMER_KEY]);
+  const key = timerKey();
+  chrome.storage.local.get(key, (stored) => {
+    if (timerStorageFailed()) return;
+    timerSession = todaySession(stored[key]);
     timerLoaded = true;
     syncTimer();
   });
 }
 
-function writeTimerSession(all, session) {
-  chrome.storage.local.set({
-    [TIMER_KEY]: { ...all, [currentSiteId]: session },
-  });
-}
-
-// Each tab adds only the time since the last tick of any tab, so open tabs don't count faster.
+// Each tab adds only the time since the last tick of any tab, so open tabs don't
+// count faster. Every tick ends in syncTimer (directly or via storage.onChanged),
+// which re-asserts the overlay if the page removed it.
 function timerTick() {
-  chrome.storage.local.get(TIMER_KEY, (stored) => {
-    const session = todaySession(stored[TIMER_KEY]);
-    if (!session) {
-      timerSession = null;
+  if (timerContextLost()) return;
+  const key = timerKey();
+  chrome.storage.local.get(key, (stored) => {
+    if (timerStorageFailed()) return;
+    const session = todaySession(stored[key]);
+    if (!session || session.usedMs >= session.limitMs) {
+      timerSession = session;
       syncTimer();
       return;
     }
-    if (session.usedMs >= session.limitMs) return;
     const now = Date.now();
+    // Chrome throttles hidden tabs to about one tick per minute.
+    const maxTickMs = document.visibilityState === "visible" ? 2000 : 61000;
     session.usedMs += Math.min(
       Math.max(now - session.lastTickAt, 0),
-      TIMER_MAX_TICK_MS,
+      maxTickMs,
     );
     session.lastTickAt = now;
-    writeTimerSession(stored[TIMER_KEY], session);
+    chrome.storage.local.set({ [key]: session }, timerStorageFailed);
   });
 }
 
@@ -687,8 +709,10 @@ function blockTimer() {
 }
 
 // Prompt/block: keep videos paused. Waiting for expiry: block when the playing
-// video ends, pauses, wraps around, or another video plays.
+// video ends, pauses, seeks (rewatch or loop), is reused for another video
+// (emptied), or another video plays.
 function onTimerMedia(event) {
+  if (!timerLoaded || !isTimerOn()) return;
   const video = event.target;
   if (!(video instanceof window.HTMLVideoElement)) return;
   if (!timerSession || timerBlocked) {
@@ -696,33 +720,28 @@ function onTimerMedia(event) {
     return;
   }
   if (!timerWaiting) return;
-  if (video !== timerVideo) {
-    if (event.type === "play") blockTimer();
-    return;
-  }
-  if (event.type === "pause" || event.type === "ended") {
-    blockTimer();
-  } else if (event.type === "timeupdate") {
-    if (video.currentTime > video.duration - 2) timerNearEnd = true;
-    else if (timerNearEnd && video.currentTime < 2) blockTimer();
-  }
+  if (video === timerVideo || event.type === "play") blockTimer();
 }
 
-function submitTimerPrompt(form) {
-  const raw = form.querySelector("input").value.trim();
-  const minutes = Number(raw);
-  if (!/^\d+$/.test(raw) || minutes < 1 || minutes > 120) {
-    form.querySelector(".ff-timer-error").textContent =
-      "Enter a whole number from 1 to 120.";
-    return;
-  }
-  chrome.storage.local.get(TIMER_KEY, (stored) => {
-    writeTimerSession(stored[TIMER_KEY], {
-      day: localDay(),
-      limitMs: minutes * 60000,
-      usedMs: 0,
-      lastTickAt: Date.now(),
-    });
+function submitTimerPrompt(minutes) {
+  if (timerContextLost()) return;
+  const key = timerKey();
+  const day = localDay();
+  chrome.storage.local.get(key, (stored) => {
+    if (timerStorageFailed()) return;
+    // Another tab already started today's timer, or the clock was set back.
+    if (stored[key]?.day >= day) return;
+    chrome.storage.local.set(
+      {
+        [key]: {
+          day,
+          limitMs: minutes * 60000,
+          usedMs: 0,
+          lastTickAt: Date.now(),
+        },
+      },
+      timerStorageFailed,
+    );
   });
 }
 
@@ -736,18 +755,22 @@ function setTimerOverlay(kind) {
   overlay.id = "ff-timer-overlay";
   overlay.dataset.kind = kind;
   if (kind === "blocked") {
+    overlay.setAttribute("role", "alert");
     overlay.textContent = "Time's up — see you tomorrow";
   } else {
-    overlay.innerHTML = `<form class="ff-timer-form" novalidate>
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.innerHTML = `<form class="ff-timer-form">
       <label>How many minutes do you want to use this site today?
-        <input type="number" min="1" max="120" step="1" />
+        <input type="number" min="1" max="120" step="1" required />
       </label>
       <button type="submit">Start</button>
-      <div class="ff-timer-error"></div>
     </form>`;
     overlay.firstElementChild.addEventListener("submit", (event) => {
       event.preventDefault();
-      submitTimerPrompt(event.currentTarget);
+      submitTimerPrompt(
+        Number(event.currentTarget.querySelector("input").value),
+      );
     });
   }
   document.body.appendChild(overlay);
@@ -768,74 +791,82 @@ function setTimerBadge(text) {
   badge.textContent = text;
 }
 
-// Reconciles overlays, badge, interval and media listeners with the current
+// Reconciles interval, overlays, badge and video filter with the current
 // settings and session.
 function syncTimer() {
   if (!document.body || !timerLoaded) return;
 
-  if (!isTimerOn() || !timerSession) {
+  if (!isTimerOn()) {
     window.clearInterval(timerIntervalId);
     timerIntervalId = 0;
-    timerWaiting = timerBlocked = false;
-    timerVideo = null;
-    if (timerMinutes !== null) {
-      timerMinutes = null;
-      applyDynamicRules();
-      updateObserverState();
-    }
-    setTimerBadge(null);
-    if (isTimerOn()) {
-      TIMER_MEDIA_EVENTS.forEach((type) =>
-        document.addEventListener(type, onTimerMedia, true),
-      );
-      setTimerOverlay("prompt");
-      pauseVideos();
-    } else {
-      TIMER_MEDIA_EVENTS.forEach((type) =>
-        document.removeEventListener(type, onTimerMedia, true),
-      );
-      setTimerOverlay(null);
-    }
-    return;
+  } else if (!timerIntervalId) {
+    timerIntervalId = window.setInterval(timerTick, 1000);
   }
 
-  TIMER_MEDIA_EVENTS.forEach((type) =>
-    document.addEventListener(type, onTimerMedia, true),
-  );
-  if (!timerIntervalId) timerIntervalId = window.setInterval(timerTick, 1000);
-
   const remaining = getTimerRemainingMs();
-  if (remaining > 0) {
+  if (remaining === null) {
+    if (timerVideo) timerVideo.loop = timerVideoLoop;
+    timerVideo = null;
+    timerWaiting = timerBlocked = timerSawRunning = false;
+  } else if (remaining > 0) {
     timerWaiting = timerBlocked = false;
+    timerSawRunning = true;
   } else if (!timerWaiting && !timerBlocked) {
-    timerVideo =
-      Array.from(document.querySelectorAll("video")).find(
-        (video) => !video.paused && !video.ended,
-      ) || null;
+    // Live streams never end, and YouTube's muted home previews aren't watched.
+    const selector =
+      currentSiteId === "youtube" ? "#movie_player video" : "video";
+    timerVideo = timerSawRunning
+      ? Array.from(document.querySelectorAll(selector)).find(
+          (video) =>
+            !video.paused && !video.ended && Number.isFinite(video.duration),
+        ) || null
+      : null;
     if (timerVideo) {
+      timerVideoLoop = timerVideo.loop;
       timerVideo.loop = false;
-      timerNearEnd = false;
       timerWaiting = true;
     } else {
       timerBlocked = true;
     }
   }
 
-  setTimerOverlay(timerBlocked ? "blocked" : null);
-  if (timerBlocked) pauseVideos();
+  let overlay = null;
+  if (remaining === null && isTimerOn()) overlay = "prompt";
+  else if (timerBlocked) overlay = "blocked";
+  setTimerOverlay(overlay);
+  if (overlay) {
+    pauseVideos();
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  }
 
-  const minutes = Math.floor(remaining / 60000);
+  const minutes = remaining === null ? null : Math.floor(remaining / 60000);
   setTimerBadge(
-    !timerBlocked && isFeatureEnabled(timerFeature("SHOW_REMAINING"))
+    minutes !== null &&
+      !timerBlocked &&
+      isFeatureEnabled(timerFeature("SHOW_REMAINING"))
       ? `Time left: ${minutes} min`
       : null,
   );
   if (minutes !== timerMinutes) {
     timerMinutes = minutes;
-    applyDynamicRules();
-    updateObserverState();
+    if (currentSiteId === "youtube") {
+      applyDynamicRules();
+      updateObserverState();
+    }
   }
 }
+
+TIMER_MEDIA_EVENTS.forEach((type) =>
+  document.addEventListener(type, onTimerMedia, true),
+);
+
+// Keep keyboard focus inside the prompt.
+document.addEventListener("focusin", (event) => {
+  const overlay = document.getElementById("ff-timer-overlay");
+  if (overlay?.dataset.kind === "prompt" && !overlay.contains(event.target)) {
+    overlay.querySelector("input").focus();
+  }
+});
 
 function init() {
   if (initialized) return;
@@ -859,9 +890,12 @@ document.addEventListener("yt-navigate-finish", () => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes[TIMER_KEY]) {
-    timerSession = todaySession(changes[TIMER_KEY].newValue);
-    syncTimer();
+  if (area === "local") {
+    const change = changes[timerKey()];
+    if (change) {
+      timerSession = todaySession(change.newValue);
+      syncTimer();
+    }
     return;
   }
   if (area !== "sync") return;
