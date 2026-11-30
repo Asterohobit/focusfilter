@@ -76,7 +76,7 @@ html[data-ff-global="1"][data-ff-rule-yt-comments-disable="1"] ytd-comments {
 
 /* Hide all subscription related elements */
 html[data-ff-global="1"][data-ff-rule-yt-subscriptions-hide="1"]
-  ytd-guide-section-renderer[section-identifier="subscriptions"],
+  ytd-guide-section-renderer:has(#header-entry a[href="/feed/subscriptions"]),
 html[data-ff-global="1"][data-ff-rule-yt-subscriptions-hide="1"]
   ytd-channel-renderer[subscribed] {
   display: none !important;
