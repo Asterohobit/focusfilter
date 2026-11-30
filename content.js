@@ -10,6 +10,8 @@ const SITE_DEFS = {
       { id: "YT_SHORTS_NEXT_SHORT", defaultEnabled: false },
       { id: "YT_DISABLE_AUTOPLAY", defaultEnabled: true },
       { id: "YT_COMMENTS_DISABLE", defaultEnabled: false },
+      { id: "YT_TIMER_MODE", defaultEnabled: false },
+      { id: "YT_TIMER_SHOW_REMAINING", defaultEnabled: false },
       { id: "GRAYSCALE", defaultEnabled: false },
     ],
     ruleDefs: [
@@ -53,6 +55,8 @@ const SITE_DEFS = {
       { id: "INSTA_HIDE_ADS_HOMEFEED", defaultEnabled: true },
       { id: "INSTA_HIDE_REELS_BUTTON", defaultEnabled: true },
       { id: "INSTA_HIDE_EXPLORE_BUTTON", defaultEnabled: true },
+      { id: "INSTA_TIMER_MODE", defaultEnabled: false },
+      { id: "INSTA_TIMER_SHOW_REMAINING", defaultEnabled: false },
       { id: "GRAYSCALE", defaultEnabled: false },
     ],
     ruleDefs: [
@@ -78,9 +82,26 @@ const SITE_DEFS = {
 const SITE_DEFAULT_ID = "youtube";
 const INLINE_HIDE_ATTR = "data-ff-inline-hidden";
 const ENDCARD_HIDE_ATTR = "data-ff-endcard-hidden";
+// Hidden via a CSS rule on the attribute (not inline display) so it never
+// clashes with the Shorts cleanup, which hides some of the same tiles inline.
+const TIMER_HIDE_ATTR = "data-ff-timer-hidden";
+const VIDEO_TILE_SELECTOR = [
+  "ytd-rich-item-renderer",
+  "ytd-video-renderer",
+  "ytd-compact-video-renderer",
+  "ytd-grid-video-renderer",
+  "yt-lockup-view-model",
+  "ytm-video-with-context-renderer",
+  "ytm-compact-video-renderer",
+].join(",");
+const VIDEO_THUMB_SELECTOR =
+  "ytd-thumbnail, yt-thumbnail-view-model, ytm-thumbnail-cover";
 const CUSTOM_RULES_STYLE_ID = "ff-custom-rules-style";
 const GRAYSCALE_STYLE_ID = "ff-grayscale-style";
 const SETTINGS_VERSION_KEY = "settingsVersion";
+const TIMER_KEY = "timerSessions";
+const TIMER_MAX_TICK_MS = 2000;
+const TIMER_MEDIA_EVENTS = ["play", "pause", "ended", "timeupdate"];
 const CURRENT_SETTINGS_VERSION = chrome.runtime.getManifest().version;
 const defaults = {
   globalEnabled: true,
@@ -352,6 +373,59 @@ function restoreEndCardElements() {
   });
 }
 
+// "1:02:03" / "4:05" → ms; anything else → null.
+function parseDurationMs(text) {
+  const value = text.trim();
+  if (!/^\d+(:\d{2}){1,2}$/.test(value)) return null;
+  return (
+    value.split(":").reduce((acc, part) => acc * 60 + Number(part), 0) * 1000
+  );
+}
+
+// Badge markup changes often, so take the first text node in the thumbnail
+// that looks like a duration instead of relying on a badge class.
+function getTileDurationMs(tile) {
+  const area = tile.querySelector(VIDEO_THUMB_SELECTOR) || tile;
+  const walker = document.createTreeWalker(area, window.NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const ms = parseDurationMs(walker.currentNode.textContent);
+    if (ms !== null) return ms;
+  }
+  return null;
+}
+
+// Tiles nest (e.g. yt-lockup-view-model inside ytd-rich-item-renderer); only
+// the outermost one is hidden so grids don't keep empty cells.
+function outermostTile(el) {
+  let tile = el;
+  let parent;
+  while ((parent = tile.parentElement?.closest(VIDEO_TILE_SELECTOR))) {
+    tile = parent;
+  }
+  return tile;
+}
+
+// Shows a tile only if its duration fits the remaining time. Also checks the
+// tile around each root, so a badge rendered after its tile re-evaluates it.
+function filterVideosByRemainingTime(root, remainingMs) {
+  const tiles = new Set();
+  eachMatch(root, VIDEO_TILE_SELECTOR, (tile) =>
+    tiles.add(outermostTile(tile)),
+  );
+  const enclosing = root !== document && root.closest?.(VIDEO_TILE_SELECTOR);
+  if (enclosing) tiles.add(outermostTile(enclosing));
+  tiles.forEach((tile) => {
+    const ms = getTileDurationMs(tile);
+    tile.toggleAttribute(TIMER_HIDE_ATTR, ms === null || ms > remainingMs);
+  });
+}
+
+function restoreTimerHiddenVideos() {
+  document.querySelectorAll(`[${TIMER_HIDE_ATTR}]`).forEach((el) => {
+    el.removeAttribute(TIMER_HIDE_ATTR);
+  });
+}
+
 function restoreInlineHiddenElements() {
   document.querySelectorAll(`[${INLINE_HIDE_ATTR}]`).forEach((el) => {
     el.removeAttribute(INLINE_HIDE_ATTR);
@@ -383,6 +457,10 @@ function shouldRunHideEndCards() {
   );
 }
 
+function shouldRunTimerVideoFilter() {
+  return currentSiteId === "youtube" && getTimerRemainingMs() !== null;
+}
+
 // Applies the JS-based dynamic rules. When called without roots (init, state
 // change, navigation) it scans the whole document; the throttled observer
 // passes the set of newly-added nodes so scans stay scoped to what changed.
@@ -412,6 +490,13 @@ function applyDynamicRules(roots) {
     restoreEndCardElements();
   }
 
+  if (shouldRunTimerVideoFilter()) {
+    const remainingMs = getTimerRemainingMs();
+    targets.forEach((root) => filterVideosByRemainingTime(root, remainingMs));
+  } else {
+    restoreTimerHiddenVideos();
+  }
+
   if (!shouldRunDynamicShortsCleanup()) {
     restoreInlineHiddenElements();
   }
@@ -421,7 +506,8 @@ function updateObserverState() {
   const shouldRun =
     shouldRunDynamicShortsCleanup() ||
     shouldRunDisableAutoplay() ||
-    shouldRunHideEndCards();
+    shouldRunHideEndCards() ||
+    shouldRunTimerVideoFilter();
   if (!shouldRun && isObserverRunning) {
     observer.disconnect();
     isObserverRunning = false;
@@ -482,6 +568,7 @@ function applyState(nextState) {
   if (document.body) {
     updateObserverState();
   }
+  syncTimer();
 }
 
 function loadStateWithVersionReset(callback) {
@@ -524,12 +611,239 @@ function loadStateWithVersionReset(callback) {
   );
 }
 
+let timerSession = null;
+let timerLoaded = false;
+let timerIntervalId = 0;
+let timerWaiting = false;
+let timerBlocked = false;
+let timerVideo = null;
+let timerNearEnd = false;
+let timerMinutes = null;
+
+function timerFeature(suffix) {
+  return `${currentSiteId === "youtube" ? "YT" : "INSTA"}_TIMER_${suffix}`;
+}
+
+function isTimerOn() {
+  return state.globalEnabled && isFeatureEnabled(timerFeature("MODE"));
+}
+
+// Remaining ms of today's timer for the current site, or null when no timer is active.
+function getTimerRemainingMs() {
+  if (!isTimerOn() || !timerSession) return null;
+  return Math.max(0, timerSession.limitMs - timerSession.usedMs);
+}
+
+function localDay() {
+  return new Date().toLocaleDateString("en-CA");
+}
+
+function todaySession(all) {
+  const session = all?.[currentSiteId];
+  return session && session.day === localDay() ? session : null;
+}
+
+function loadTimer() {
+  chrome.storage.local.get(TIMER_KEY, (stored) => {
+    timerSession = todaySession(stored[TIMER_KEY]);
+    timerLoaded = true;
+    syncTimer();
+  });
+}
+
+function writeTimerSession(all, session) {
+  chrome.storage.local.set({
+    [TIMER_KEY]: { ...all, [currentSiteId]: session },
+  });
+}
+
+// Each tab adds only the time since the last tick of any tab, so open tabs don't count faster.
+function timerTick() {
+  chrome.storage.local.get(TIMER_KEY, (stored) => {
+    const session = todaySession(stored[TIMER_KEY]);
+    if (!session) {
+      timerSession = null;
+      syncTimer();
+      return;
+    }
+    if (session.usedMs >= session.limitMs) return;
+    const now = Date.now();
+    session.usedMs += Math.min(
+      Math.max(now - session.lastTickAt, 0),
+      TIMER_MAX_TICK_MS,
+    );
+    session.lastTickAt = now;
+    writeTimerSession(stored[TIMER_KEY], session);
+  });
+}
+
+function pauseVideos() {
+  document.querySelectorAll("video").forEach((video) => video.pause());
+}
+
+function blockTimer() {
+  timerBlocked = true;
+  syncTimer();
+}
+
+// Prompt/block: keep videos paused. Waiting for expiry: block when the playing
+// video ends, pauses, wraps around, or another video plays.
+function onTimerMedia(event) {
+  const video = event.target;
+  if (!(video instanceof window.HTMLVideoElement)) return;
+  if (!timerSession || timerBlocked) {
+    if (event.type === "play") video.pause();
+    return;
+  }
+  if (!timerWaiting) return;
+  if (video !== timerVideo) {
+    if (event.type === "play") blockTimer();
+    return;
+  }
+  if (event.type === "pause" || event.type === "ended") {
+    blockTimer();
+  } else if (event.type === "timeupdate") {
+    if (video.currentTime > video.duration - 2) timerNearEnd = true;
+    else if (timerNearEnd && video.currentTime < 2) blockTimer();
+  }
+}
+
+function submitTimerPrompt(form) {
+  const raw = form.querySelector("input").value.trim();
+  const minutes = Number(raw);
+  if (!/^\d+$/.test(raw) || minutes < 1 || minutes > 120) {
+    form.querySelector(".ff-timer-error").textContent =
+      "Enter a whole number from 1 to 120.";
+    return;
+  }
+  chrome.storage.local.get(TIMER_KEY, (stored) => {
+    writeTimerSession(stored[TIMER_KEY], {
+      day: localDay(),
+      limitMs: minutes * 60000,
+      usedMs: 0,
+      lastTickAt: Date.now(),
+    });
+  });
+}
+
+function setTimerOverlay(kind) {
+  let overlay = document.getElementById("ff-timer-overlay");
+  if (overlay && overlay.dataset.kind === kind) return;
+  overlay?.remove();
+  if (!kind) return;
+
+  overlay = document.createElement("div");
+  overlay.id = "ff-timer-overlay";
+  overlay.dataset.kind = kind;
+  if (kind === "blocked") {
+    overlay.textContent = "Time's up — see you tomorrow";
+  } else {
+    overlay.innerHTML = `<form class="ff-timer-form" novalidate>
+      <label>How many minutes do you want to use this site today?
+        <input type="number" min="1" max="120" step="1" />
+      </label>
+      <button type="submit">Start</button>
+      <div class="ff-timer-error"></div>
+    </form>`;
+    overlay.firstElementChild.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitTimerPrompt(event.currentTarget);
+    });
+  }
+  document.body.appendChild(overlay);
+  overlay.querySelector("input")?.focus();
+}
+
+function setTimerBadge(text) {
+  let badge = document.getElementById("ff-timer-badge");
+  if (text === null) {
+    badge?.remove();
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement("div");
+    badge.id = "ff-timer-badge";
+    document.body.appendChild(badge);
+  }
+  badge.textContent = text;
+}
+
+// Reconciles overlays, badge, interval and media listeners with the current
+// settings and session.
+function syncTimer() {
+  if (!document.body || !timerLoaded) return;
+
+  if (!isTimerOn() || !timerSession) {
+    window.clearInterval(timerIntervalId);
+    timerIntervalId = 0;
+    timerWaiting = timerBlocked = false;
+    timerVideo = null;
+    if (timerMinutes !== null) {
+      timerMinutes = null;
+      applyDynamicRules();
+      updateObserverState();
+    }
+    setTimerBadge(null);
+    if (isTimerOn()) {
+      TIMER_MEDIA_EVENTS.forEach((type) =>
+        document.addEventListener(type, onTimerMedia, true),
+      );
+      setTimerOverlay("prompt");
+      pauseVideos();
+    } else {
+      TIMER_MEDIA_EVENTS.forEach((type) =>
+        document.removeEventListener(type, onTimerMedia, true),
+      );
+      setTimerOverlay(null);
+    }
+    return;
+  }
+
+  TIMER_MEDIA_EVENTS.forEach((type) =>
+    document.addEventListener(type, onTimerMedia, true),
+  );
+  if (!timerIntervalId) timerIntervalId = window.setInterval(timerTick, 1000);
+
+  const remaining = getTimerRemainingMs();
+  if (remaining > 0) {
+    timerWaiting = timerBlocked = false;
+  } else if (!timerWaiting && !timerBlocked) {
+    timerVideo =
+      Array.from(document.querySelectorAll("video")).find(
+        (video) => !video.paused && !video.ended,
+      ) || null;
+    if (timerVideo) {
+      timerVideo.loop = false;
+      timerNearEnd = false;
+      timerWaiting = true;
+    } else {
+      timerBlocked = true;
+    }
+  }
+
+  setTimerOverlay(timerBlocked ? "blocked" : null);
+  if (timerBlocked) pauseVideos();
+
+  const minutes = Math.floor(remaining / 60000);
+  setTimerBadge(
+    !timerBlocked && isFeatureEnabled(timerFeature("SHOW_REMAINING"))
+      ? `Time left: ${minutes} min`
+      : null,
+  );
+  if (minutes !== timerMinutes) {
+    timerMinutes = minutes;
+    applyDynamicRules();
+    updateObserverState();
+  }
+}
+
 function init() {
   if (initialized) return;
   initialized = true;
 
   loadStateWithVersionReset((storedState) => {
     applyState(storedState);
+    loadTimer();
     if (!document.body) return;
     updateObserverState();
   });
@@ -545,6 +859,11 @@ document.addEventListener("yt-navigate-finish", () => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes[TIMER_KEY]) {
+    timerSession = todaySession(changes[TIMER_KEY].newValue);
+    syncTimer();
+    return;
+  }
   if (area !== "sync") return;
   const hasRelevantChange =
     Object.prototype.hasOwnProperty.call(changes, "globalEnabled") ||

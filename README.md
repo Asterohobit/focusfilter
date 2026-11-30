@@ -13,6 +13,7 @@ A Firefox/Chrome browser extension designed to block unwanted components from Yo
 - Master toggle plus independent key-based feature toggles in the popup
 - Hide short video content
 - Display website in grayscale for less dopamin
+- Timer mode: set a daily time limit when opening YouTube or Instagram, blocked until tomorrow once it's used up; YouTube only shows videos that fit in the remaining time
 - Custom CSS selector rules with an enable switch and multiline editor
 
 ## Custom Rules
