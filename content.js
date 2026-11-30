@@ -93,6 +93,9 @@ const VIDEO_TILE_SELECTOR = [
   "yt-lockup-view-model",
   "ytm-video-with-context-renderer",
   "ytm-compact-video-renderer",
+  ".ytp-videowall-still",
+  ".ytp-modern-videowall-still",
+  ".ytp-ce-video",
 ].join(",");
 const VIDEO_THUMB_SELECTOR =
   "ytd-thumbnail, yt-thumbnail-view-model, ytm-thumbnail-cover";
