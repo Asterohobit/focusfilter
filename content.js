@@ -99,7 +99,16 @@ const VIDEO_THUMB_SELECTOR =
 const CUSTOM_RULES_STYLE_ID = "ff-custom-rules-style";
 const GRAYSCALE_STYLE_ID = "ff-grayscale-style";
 const SETTINGS_VERSION_KEY = "settingsVersion";
-const TIMER_MEDIA_EVENTS = ["play", "pause", "ended", "emptied", "seeking"];
+const TIMER_MEDIA_EVENTS = [
+  "play",
+  "pause",
+  "ended",
+  "emptied",
+  "seeking",
+  "timeupdate",
+];
+// studio., music. etc. are not timed.
+const TIMER_YOUTUBE_HOSTS = ["youtube.com", "www.youtube.com", "m.youtube.com"];
 const CURRENT_SETTINGS_VERSION = chrome.runtime.getManifest().version;
 const defaults = {
   globalEnabled: true,
@@ -185,9 +194,10 @@ const observer = new MutationObserver((mutations) => {
     mutation.addedNodes.forEach((node) => {
       if (node.nodeType === Node.ELEMENT_NODE) {
         pendingRoots.add(node);
-      } else if (node.nodeType === Node.TEXT_NODE && node.parentElement) {
+      } else if (node.nodeType === Node.TEXT_NODE) {
         // e.g. a duration badge filled in after its tile rendered
-        pendingRoots.add(node.parentElement);
+        const tile = node.parentElement?.closest(VIDEO_TILE_SELECTOR);
+        if (tile) pendingRoots.add(tile);
       }
     });
   }
@@ -615,13 +625,17 @@ function loadStateWithVersionReset(callback) {
 let timerSession = null;
 let timerLoaded = false;
 let timerIntervalId = 0;
+// When this tab's interval last ticked; bounds what a single tick can count.
+let timerTabTickAt = 0;
 let timerWaiting = false;
 let timerBlocked = false;
 // Only a tab that saw the time run out lets the playing video finish.
 let timerSawRunning = false;
 let timerVideo = null;
 let timerVideoLoop = false;
+let timerVideoTime = 0;
 let timerMinutes = null;
+let timerBadgeClosed = false;
 
 function timerFeature(suffix) {
   return `${currentSiteId === "youtube" ? "YT" : "INSTA"}_TIMER_${suffix}`;
@@ -632,7 +646,12 @@ function timerKey() {
 }
 
 function isTimerOn() {
-  return state.globalEnabled && isFeatureEnabled(timerFeature("MODE"));
+  return (
+    state.globalEnabled &&
+    isFeatureEnabled(timerFeature("MODE")) &&
+    (currentSiteId !== "youtube" ||
+      TIMER_YOUTUBE_HOSTS.includes(window.location.hostname.toLowerCase()))
+  );
 }
 
 // Remaining ms of today's timer for the current site, or null when no timer is active.
@@ -647,8 +666,14 @@ function localDay() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+// A session from a later day (clock set back) counts as used up, so setting
+// the clock back can't start a fresh timer.
 function todaySession(session) {
-  return session && session.day === localDay() ? session : null;
+  const day = localDay();
+  if (!session || session.day < day) return null;
+  return session.day === day
+    ? session
+    : { ...session, usedMs: session.limitMs };
 }
 
 function timerContextLost() {
@@ -675,24 +700,31 @@ function loadTimer() {
 
 // Each tab adds only the time since the last tick of any tab, so open tabs don't
 // count faster. Every tick ends in syncTimer (directly or via storage.onChanged),
-// which re-asserts the overlay if the page removed it.
+// which re-asserts the overlay if the page removed it. Until the session has
+// loaded, the tick retries loading it.
 function timerTick() {
   if (timerContextLost()) return;
+  if (!timerLoaded) {
+    loadTimer();
+    return;
+  }
   const key = timerKey();
   chrome.storage.local.get(key, (stored) => {
     if (timerStorageFailed()) return;
+    const now = Date.now();
+    const tabStepMs = now - timerTabTickAt;
+    timerTabTickAt = now;
     const session = todaySession(stored[key]);
     if (!session || session.usedMs >= session.limitMs) {
       timerSession = session;
       syncTimer();
       return;
     }
-    const now = Date.now();
     // Chrome throttles hidden tabs to about one tick per minute.
     const maxTickMs = document.visibilityState === "visible" ? 2000 : 61000;
-    session.usedMs += Math.min(
-      Math.max(now - session.lastTickAt, 0),
-      maxTickMs,
+    session.usedMs += Math.max(
+      0,
+      Math.min(now - session.lastTickAt, tabStepMs, maxTickMs),
     );
     session.lastTickAt = now;
     chrome.storage.local.set({ [key]: session }, timerStorageFailed);
@@ -720,6 +752,20 @@ function onTimerMedia(event) {
     return;
   }
   if (!timerWaiting) return;
+  if (event.type === "timeupdate") {
+    if (video === timerVideo) timerVideoTime = video.currentTime;
+    return;
+  }
+  // YouTube plays ads in the same <video>.
+  if (
+    ["emptied", "play", "seeking"].includes(event.type) &&
+    video.closest("#movie_player")?.classList.contains("ad-showing")
+  ) {
+    return;
+  }
+  // YouTube seeks forward a little on its own (e.g. buffering, ad end).
+  const jump = video.currentTime - timerVideoTime;
+  if (event.type === "seeking" && jump >= 0 && jump < 2) return;
   if (video === timerVideo || event.type === "play") blockTimer();
 }
 
@@ -729,8 +775,13 @@ function submitTimerPrompt(minutes) {
   const day = localDay();
   chrome.storage.local.get(key, (stored) => {
     if (timerStorageFailed()) return;
-    // Another tab already started today's timer, or the clock was set back.
-    if (stored[key]?.day >= day) return;
+    // Another tab already started today's timer, or the clock was set back
+    // (that session counts as used up, so the block shows).
+    if (stored[key]?.day >= day) {
+      timerSession = todaySession(stored[key]);
+      syncTimer();
+      return;
+    }
     chrome.storage.local.set(
       {
         [key]: {
@@ -745,63 +796,71 @@ function submitTimerPrompt(minutes) {
   });
 }
 
+// A modal <dialog> makes the page inert and sits in the top layer; every sync
+// re-opens it if Escape or the page closed it.
 function setTimerOverlay(kind) {
   let overlay = document.getElementById("ff-timer-overlay");
-  if (overlay && overlay.dataset.kind === kind) return;
-  overlay?.remove();
-  if (!kind) return;
-
-  overlay = document.createElement("div");
-  overlay.id = "ff-timer-overlay";
-  overlay.dataset.kind = kind;
-  if (kind === "blocked") {
-    overlay.setAttribute("role", "alert");
-    overlay.textContent = "Time's up — see you tomorrow";
-  } else {
-    overlay.setAttribute("role", "dialog");
-    overlay.setAttribute("aria-modal", "true");
-    overlay.innerHTML = `<form class="ff-timer-form">
-      <label>How many minutes do you want to use this site today?
-        <input type="number" min="1" max="120" step="1" required />
-      </label>
-      <button type="submit">Start</button>
-    </form>`;
-    overlay.firstElementChild.addEventListener("submit", (event) => {
-      event.preventDefault();
-      submitTimerPrompt(
-        Number(event.currentTarget.querySelector("input").value),
-      );
-    });
+  if (overlay?.dataset.kind !== kind) {
+    overlay?.remove();
+    if (!kind) return;
+    overlay = document.createElement("dialog");
+    overlay.id = "ff-timer-overlay";
+    overlay.dataset.kind = kind;
+    overlay.addEventListener("cancel", (event) => event.preventDefault());
+    if (kind === "blocked") {
+      overlay.setAttribute("aria-label", "Time's up");
+      overlay.textContent = "Time's up — see you tomorrow";
+    } else {
+      overlay.setAttribute("aria-label", "Start timer");
+      overlay.innerHTML = `<form class="ff-timer-form">
+        <label>How many minutes do you want to use this site today?
+          <input type="number" min="1" max="120" step="1" required autofocus />
+        </label>
+        <button type="submit">Start</button>
+      </form>`;
+      overlay.firstElementChild.addEventListener("submit", (event) => {
+        event.preventDefault();
+        submitTimerPrompt(
+          Number(event.currentTarget.querySelector("input").value),
+        );
+      });
+    }
+    document.body.appendChild(overlay);
   }
-  document.body.appendChild(overlay);
-  overlay.querySelector("input")?.focus();
+  if (!overlay.open) overlay.showModal();
 }
 
 function setTimerBadge(text) {
   let badge = document.getElementById("ff-timer-badge");
-  if (text === null) {
+  if (text === null || timerBadgeClosed) {
     badge?.remove();
     return;
   }
   if (!badge) {
     badge = document.createElement("div");
     badge.id = "ff-timer-badge";
+    badge.innerHTML = `<span></span><button type="button" aria-label="Hide timer badge">×</button>`;
+    badge.querySelector("button").addEventListener("click", () => {
+      timerBadgeClosed = true;
+      badge.remove();
+    });
     document.body.appendChild(badge);
   }
-  badge.textContent = text;
+  const label = badge.firstElementChild;
+  if (label.textContent !== text) label.textContent = text;
 }
 
 // Reconciles interval, overlays, badge and video filter with the current
 // settings and session.
 function syncTimer() {
-  if (!document.body || !timerLoaded) return;
-
   if (!isTimerOn()) {
     window.clearInterval(timerIntervalId);
     timerIntervalId = 0;
   } else if (!timerIntervalId) {
+    timerTabTickAt = Date.now();
     timerIntervalId = window.setInterval(timerTick, 1000);
   }
+  if (!document.body || !timerLoaded) return;
 
   const remaining = getTimerRemainingMs();
   if (remaining === null) {
@@ -811,10 +870,17 @@ function syncTimer() {
   } else if (remaining > 0) {
     timerWaiting = timerBlocked = false;
     timerSawRunning = true;
-  } else if (!timerWaiting && !timerBlocked) {
+  } else if (timerWaiting) {
+    // Instagram unmounts the video on navigation without a media event.
+    if (!timerVideo.isConnected || timerVideo.paused || timerVideo.ended) {
+      timerBlocked = true;
+    }
+  } else if (!timerBlocked) {
     // Live streams never end, and YouTube's muted home previews aren't watched.
     const selector =
-      currentSiteId === "youtube" ? "#movie_player video" : "video";
+      currentSiteId === "youtube"
+        ? "#movie_player video, #shorts-player video"
+        : "video";
     timerVideo = timerSawRunning
       ? Array.from(document.querySelectorAll(selector)).find(
           (video) =>
@@ -824,6 +890,7 @@ function syncTimer() {
     if (timerVideo) {
       timerVideoLoop = timerVideo.loop;
       timerVideo.loop = false;
+      timerVideoTime = timerVideo.currentTime;
       timerWaiting = true;
     } else {
       timerBlocked = true;
@@ -859,14 +926,6 @@ function syncTimer() {
 TIMER_MEDIA_EVENTS.forEach((type) =>
   document.addEventListener(type, onTimerMedia, true),
 );
-
-// Keep keyboard focus inside the prompt.
-document.addEventListener("focusin", (event) => {
-  const overlay = document.getElementById("ff-timer-overlay");
-  if (overlay?.dataset.kind === "prompt" && !overlay.contains(event.target)) {
-    overlay.querySelector("input").focus();
-  }
-});
 
 function init() {
   if (initialized) return;

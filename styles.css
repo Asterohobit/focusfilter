@@ -76,7 +76,7 @@ html[data-ff-global="1"][data-ff-rule-yt-comments-disable="1"] ytd-comments {
 
 /* Hide all subscription related elements */
 html[data-ff-global="1"][data-ff-rule-yt-subscriptions-hide="1"]
-  ytd-guide-section-renderer:has(#header-entry a[href="/feed/subscriptions"]),
+  ytd-guide-section-renderer[section-identifier="subscriptions"],
 html[data-ff-global="1"][data-ff-rule-yt-subscriptions-hide="1"]
   ytd-channel-renderer[subscribed] {
   display: none !important;
@@ -94,10 +94,18 @@ html[data-ff-global="1"][data-ff-rule-yt-subscriptions-feed-hide="1"]
   display: none !important;
 }
 
+/* A modal <dialog>; stays covering the page even if it gets closed */
 #ff-timer-overlay {
   position: fixed;
   inset: 0;
   z-index: 2147483647;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -147,6 +155,17 @@ html[data-ff-global="1"][data-ff-rule-yt-subscriptions-feed-hide="1"]
   color: #fff;
   font: 12px/1.4 sans-serif;
   pointer-events: none;
+}
+
+#ff-timer-badge button {
+  margin: 0 0 0 6px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: none !important;
+  color: inherit !important;
+  font: inherit !important;
+  cursor: pointer;
+  pointer-events: auto;
 }
 
 /* --- Instagram rules --- */
