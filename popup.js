@@ -59,6 +59,19 @@ const SITE_DEFS = [
         defaultEnabled: false,
       },
       {
+        id: "YT_TIMER_MODE",
+        label: "Timer mode",
+        description:
+          "Ask how long you want to use the site; block it until tomorrow when time is up",
+        defaultEnabled: false,
+      },
+      {
+        id: "YT_TIMER_SHOW_REMAINING",
+        label: "Show remaining time",
+        description: "Small badge in the top-right corner",
+        defaultEnabled: false,
+      },
+      {
         id: "GRAYSCALE",
         label: "Grayscale site",
         description: "Render the site in black and white",
@@ -88,6 +101,19 @@ const SITE_DEFS = [
         label: "Hide Explore button",
         description: "Explore navigation button in the sidebar",
         defaultEnabled: true,
+      },
+      {
+        id: "INSTA_TIMER_MODE",
+        label: "Timer mode",
+        description:
+          "Ask how long you want to use the site; block it until tomorrow when time is up",
+        defaultEnabled: false,
+      },
+      {
+        id: "INSTA_TIMER_SHOW_REMAINING",
+        label: "Show remaining time",
+        description: "Small badge in the top-right corner",
+        defaultEnabled: false,
       },
       {
         id: "GRAYSCALE",

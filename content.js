@@ -10,6 +10,8 @@ const SITE_DEFS = {
       { id: "YT_SHORTS_NEXT_SHORT", defaultEnabled: false },
       { id: "YT_DISABLE_AUTOPLAY", defaultEnabled: true },
       { id: "YT_COMMENTS_DISABLE", defaultEnabled: false },
+      { id: "YT_TIMER_MODE", defaultEnabled: false },
+      { id: "YT_TIMER_SHOW_REMAINING", defaultEnabled: false },
       { id: "GRAYSCALE", defaultEnabled: false },
     ],
     ruleDefs: [
@@ -53,6 +55,8 @@ const SITE_DEFS = {
       { id: "INSTA_HIDE_ADS_HOMEFEED", defaultEnabled: true },
       { id: "INSTA_HIDE_REELS_BUTTON", defaultEnabled: true },
       { id: "INSTA_HIDE_EXPLORE_BUTTON", defaultEnabled: true },
+      { id: "INSTA_TIMER_MODE", defaultEnabled: false },
+      { id: "INSTA_TIMER_SHOW_REMAINING", defaultEnabled: false },
       { id: "GRAYSCALE", defaultEnabled: false },
     ],
     ruleDefs: [
@@ -78,9 +82,36 @@ const SITE_DEFS = {
 const SITE_DEFAULT_ID = "youtube";
 const INLINE_HIDE_ATTR = "data-ff-inline-hidden";
 const ENDCARD_HIDE_ATTR = "data-ff-endcard-hidden";
+// Hidden via a CSS rule on the attribute (not inline display) so it never
+// clashes with the Shorts cleanup, which hides some of the same tiles inline.
+const TIMER_HIDE_ATTR = "data-ff-timer-hidden";
+const VIDEO_TILE_SELECTOR = [
+  "ytd-rich-item-renderer",
+  "ytd-video-renderer",
+  "ytd-compact-video-renderer",
+  "ytd-grid-video-renderer",
+  "yt-lockup-view-model",
+  "ytm-video-with-context-renderer",
+  "ytm-compact-video-renderer",
+  ".ytp-videowall-still",
+  ".ytp-modern-videowall-still",
+  ".ytp-ce-video",
+].join(",");
+const VIDEO_THUMB_SELECTOR =
+  "ytd-thumbnail, yt-thumbnail-view-model, ytm-thumbnail-cover";
 const CUSTOM_RULES_STYLE_ID = "ff-custom-rules-style";
 const GRAYSCALE_STYLE_ID = "ff-grayscale-style";
 const SETTINGS_VERSION_KEY = "settingsVersion";
+const TIMER_MEDIA_EVENTS = [
+  "play",
+  "pause",
+  "ended",
+  "emptied",
+  "seeking",
+  "timeupdate",
+];
+// studio., music. etc. are not timed.
+const TIMER_YOUTUBE_HOSTS = ["youtube.com", "www.youtube.com", "m.youtube.com"];
 const CURRENT_SETTINGS_VERSION = chrome.runtime.getManifest().version;
 const defaults = {
   globalEnabled: true,
@@ -166,6 +197,10 @@ const observer = new MutationObserver((mutations) => {
     mutation.addedNodes.forEach((node) => {
       if (node.nodeType === Node.ELEMENT_NODE) {
         pendingRoots.add(node);
+      } else if (node.nodeType === Node.TEXT_NODE) {
+        // e.g. a duration badge filled in after its tile rendered
+        const tile = node.parentElement?.closest(VIDEO_TILE_SELECTOR);
+        if (tile) pendingRoots.add(tile);
       }
     });
   }
@@ -352,6 +387,59 @@ function restoreEndCardElements() {
   });
 }
 
+// "1:02:03" / "4:05" → ms; anything else → null.
+function parseDurationMs(text) {
+  const value = text.trim();
+  if (!/^\d+(:\d{2}){1,2}$/.test(value)) return null;
+  return (
+    value.split(":").reduce((acc, part) => acc * 60 + Number(part), 0) * 1000
+  );
+}
+
+// Badge markup changes often, so take the first text node in the thumbnail
+// that looks like a duration instead of relying on a badge class.
+function getTileDurationMs(tile) {
+  const area = tile.querySelector(VIDEO_THUMB_SELECTOR) || tile;
+  const walker = document.createTreeWalker(area, window.NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const ms = parseDurationMs(walker.currentNode.textContent);
+    if (ms !== null) return ms;
+  }
+  return null;
+}
+
+// Tiles nest (e.g. yt-lockup-view-model inside ytd-rich-item-renderer); only
+// the outermost one is hidden so grids don't keep empty cells.
+function outermostTile(el) {
+  let tile = el;
+  let parent;
+  while ((parent = tile.parentElement?.closest(VIDEO_TILE_SELECTOR))) {
+    tile = parent;
+  }
+  return tile;
+}
+
+// Shows a tile only if its duration fits the remaining time. Also checks the
+// tile around each root, so a badge rendered after its tile re-evaluates it.
+function filterVideosByRemainingTime(root, remainingMs) {
+  const tiles = new Set();
+  eachMatch(root, VIDEO_TILE_SELECTOR, (tile) =>
+    tiles.add(outermostTile(tile)),
+  );
+  const enclosing = root !== document && root.closest?.(VIDEO_TILE_SELECTOR);
+  if (enclosing) tiles.add(outermostTile(enclosing));
+  tiles.forEach((tile) => {
+    const ms = getTileDurationMs(tile);
+    tile.toggleAttribute(TIMER_HIDE_ATTR, ms === null || ms > remainingMs);
+  });
+}
+
+function restoreTimerHiddenVideos() {
+  document.querySelectorAll(`[${TIMER_HIDE_ATTR}]`).forEach((el) => {
+    el.removeAttribute(TIMER_HIDE_ATTR);
+  });
+}
+
 function restoreInlineHiddenElements() {
   document.querySelectorAll(`[${INLINE_HIDE_ATTR}]`).forEach((el) => {
     el.removeAttribute(INLINE_HIDE_ATTR);
@@ -383,6 +471,10 @@ function shouldRunHideEndCards() {
   );
 }
 
+function shouldRunTimerVideoFilter() {
+  return currentSiteId === "youtube" && getTimerRemainingMs() !== null;
+}
+
 // Applies the JS-based dynamic rules. When called without roots (init, state
 // change, navigation) it scans the whole document; the throttled observer
 // passes the set of newly-added nodes so scans stay scoped to what changed.
@@ -412,6 +504,13 @@ function applyDynamicRules(roots) {
     restoreEndCardElements();
   }
 
+  if (shouldRunTimerVideoFilter()) {
+    const remainingMs = getTimerRemainingMs();
+    targets.forEach((root) => filterVideosByRemainingTime(root, remainingMs));
+  } else {
+    restoreTimerHiddenVideos();
+  }
+
   if (!shouldRunDynamicShortsCleanup()) {
     restoreInlineHiddenElements();
   }
@@ -421,7 +520,8 @@ function updateObserverState() {
   const shouldRun =
     shouldRunDynamicShortsCleanup() ||
     shouldRunDisableAutoplay() ||
-    shouldRunHideEndCards();
+    shouldRunHideEndCards() ||
+    shouldRunTimerVideoFilter();
   if (!shouldRun && isObserverRunning) {
     observer.disconnect();
     isObserverRunning = false;
@@ -482,6 +582,7 @@ function applyState(nextState) {
   if (document.body) {
     updateObserverState();
   }
+  syncTimer();
 }
 
 function loadStateWithVersionReset(callback) {
@@ -524,12 +625,322 @@ function loadStateWithVersionReset(callback) {
   );
 }
 
+let timerSession = null;
+let timerLoaded = false;
+let timerIntervalId = 0;
+// When this tab's interval last ticked; bounds what a single tick can count.
+let timerTabTickAt = 0;
+let timerWaiting = false;
+let timerBlocked = false;
+// Only a tab that saw the time run out lets the playing video finish.
+let timerSawRunning = false;
+let timerVideo = null;
+let timerVideoLoop = false;
+let timerVideoTime = 0;
+let timerMinutes = null;
+let timerBadgeClosed = false;
+
+function timerFeature(suffix) {
+  return `${currentSiteId === "youtube" ? "YT" : "INSTA"}_TIMER_${suffix}`;
+}
+
+function timerKey() {
+  return `timerSession:${currentSiteId}`;
+}
+
+function isTimerOn() {
+  return (
+    state.globalEnabled &&
+    isFeatureEnabled(timerFeature("MODE")) &&
+    (currentSiteId !== "youtube" ||
+      TIMER_YOUTUBE_HOSTS.includes(window.location.hostname.toLowerCase()))
+  );
+}
+
+// Remaining ms of today's timer for the current site, or null when no timer is active.
+function getTimerRemainingMs() {
+  if (!isTimerOn() || !timerSession) return null;
+  return Math.max(0, timerSession.limitMs - timerSession.usedMs);
+}
+
+function localDay() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+// A session from a later day (clock set back) counts as used up, so setting
+// the clock back can't start a fresh timer.
+function todaySession(session) {
+  const day = localDay();
+  if (!session || session.day < day) return null;
+  return session.day === day
+    ? session
+    : { ...session, usedMs: session.limitMs };
+}
+
+function timerContextLost() {
+  if (chrome.runtime?.id) return false;
+  window.clearInterval(timerIntervalId);
+  return true;
+}
+
+function timerStorageFailed() {
+  if (!chrome.runtime.lastError) return false;
+  console.warn("[FocusFilter] timer storage", chrome.runtime.lastError);
+  return true;
+}
+
+function loadTimer() {
+  const key = timerKey();
+  chrome.storage.local.get(key, (stored) => {
+    if (timerStorageFailed()) return;
+    timerSession = todaySession(stored[key]);
+    timerLoaded = true;
+    syncTimer();
+  });
+}
+
+// Each tab adds only the time since the last tick of any tab, so open tabs don't
+// count faster. Every tick ends in syncTimer (directly or via storage.onChanged),
+// which re-asserts the overlay if the page removed it. Until the session has
+// loaded, the tick retries loading it.
+function timerTick() {
+  if (timerContextLost()) return;
+  if (!timerLoaded) {
+    loadTimer();
+    return;
+  }
+  const key = timerKey();
+  chrome.storage.local.get(key, (stored) => {
+    if (timerStorageFailed()) return;
+    const now = Date.now();
+    const tabStepMs = now - timerTabTickAt;
+    timerTabTickAt = now;
+    const session = todaySession(stored[key]);
+    if (!session || session.usedMs >= session.limitMs) {
+      timerSession = session;
+      syncTimer();
+      return;
+    }
+    // Chrome throttles hidden tabs to about one tick per minute.
+    const maxTickMs = document.visibilityState === "visible" ? 2000 : 61000;
+    session.usedMs += Math.max(
+      0,
+      Math.min(now - session.lastTickAt, tabStepMs, maxTickMs),
+    );
+    session.lastTickAt = now;
+    chrome.storage.local.set({ [key]: session }, timerStorageFailed);
+  });
+}
+
+function pauseVideos() {
+  document.querySelectorAll("video").forEach((video) => video.pause());
+}
+
+function blockTimer() {
+  timerBlocked = true;
+  syncTimer();
+}
+
+// Prompt/block: keep videos paused. Waiting for expiry: block when the playing
+// video ends, pauses, seeks (rewatch or loop), is reused for another video
+// (emptied), or another video plays.
+function onTimerMedia(event) {
+  if (!timerLoaded || !isTimerOn()) return;
+  const video = event.target;
+  if (!(video instanceof window.HTMLVideoElement)) return;
+  if (!timerSession || timerBlocked) {
+    if (event.type === "play") video.pause();
+    return;
+  }
+  if (!timerWaiting) return;
+  if (event.type === "timeupdate") {
+    if (video === timerVideo) timerVideoTime = video.currentTime;
+    return;
+  }
+  // YouTube plays ads in the same <video>.
+  if (
+    ["emptied", "play", "seeking"].includes(event.type) &&
+    video.closest("#movie_player")?.classList.contains("ad-showing")
+  ) {
+    return;
+  }
+  // YouTube seeks forward a little on its own (e.g. buffering, ad end).
+  const jump = video.currentTime - timerVideoTime;
+  if (event.type === "seeking" && jump >= 0 && jump < 2) return;
+  if (video === timerVideo || event.type === "play") blockTimer();
+}
+
+function submitTimerPrompt(minutes) {
+  if (timerContextLost()) return;
+  const key = timerKey();
+  const day = localDay();
+  chrome.storage.local.get(key, (stored) => {
+    if (timerStorageFailed()) return;
+    // Another tab already started today's timer, or the clock was set back
+    // (that session counts as used up, so the block shows).
+    if (stored[key]?.day >= day) {
+      timerSession = todaySession(stored[key]);
+      syncTimer();
+      return;
+    }
+    chrome.storage.local.set(
+      {
+        [key]: {
+          day,
+          limitMs: minutes * 60000,
+          usedMs: 0,
+          lastTickAt: Date.now(),
+        },
+      },
+      timerStorageFailed,
+    );
+  });
+}
+
+// A modal <dialog> makes the page inert and sits in the top layer; every sync
+// re-opens it if Escape or the page closed it.
+function setTimerOverlay(kind) {
+  let overlay = document.getElementById("ff-timer-overlay");
+  if (overlay?.dataset.kind !== kind) {
+    overlay?.remove();
+    if (!kind) return;
+    overlay = document.createElement("dialog");
+    overlay.id = "ff-timer-overlay";
+    overlay.dataset.kind = kind;
+    overlay.addEventListener("cancel", (event) => event.preventDefault());
+    if (kind === "blocked") {
+      overlay.setAttribute("aria-label", "Time's up");
+      overlay.textContent = "Time's up — see you tomorrow";
+    } else {
+      overlay.setAttribute("aria-label", "Start timer");
+      overlay.innerHTML = `<form class="ff-timer-form">
+        <label>How many minutes do you want to use this site today?
+          <input type="number" min="1" max="120" step="1" required autofocus />
+        </label>
+        <button type="submit">Start</button>
+      </form>`;
+      overlay.firstElementChild.addEventListener("submit", (event) => {
+        event.preventDefault();
+        submitTimerPrompt(
+          Number(event.currentTarget.querySelector("input").value),
+        );
+      });
+    }
+    document.body.appendChild(overlay);
+  }
+  if (!overlay.open) overlay.showModal();
+}
+
+function setTimerBadge(text) {
+  let badge = document.getElementById("ff-timer-badge");
+  if (text === null || timerBadgeClosed) {
+    badge?.remove();
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement("div");
+    badge.id = "ff-timer-badge";
+    badge.innerHTML = `<span></span><button type="button" aria-label="Hide timer badge">×</button>`;
+    badge.querySelector("button").addEventListener("click", () => {
+      timerBadgeClosed = true;
+      badge.remove();
+    });
+    document.body.appendChild(badge);
+  }
+  const label = badge.firstElementChild;
+  if (label.textContent !== text) label.textContent = text;
+}
+
+// Reconciles interval, overlays, badge and video filter with the current
+// settings and session.
+function syncTimer() {
+  if (!isTimerOn()) {
+    window.clearInterval(timerIntervalId);
+    timerIntervalId = 0;
+  } else if (!timerIntervalId) {
+    timerTabTickAt = Date.now();
+    timerIntervalId = window.setInterval(timerTick, 1000);
+  }
+  if (!document.body || !timerLoaded) return;
+
+  const remaining = getTimerRemainingMs();
+  if (remaining === null) {
+    if (timerVideo) timerVideo.loop = timerVideoLoop;
+    timerVideo = null;
+    timerWaiting = timerBlocked = timerSawRunning = false;
+  } else if (remaining > 0) {
+    timerWaiting = timerBlocked = false;
+    timerSawRunning = true;
+  } else if (timerWaiting) {
+    // Instagram unmounts the video on navigation without a media event.
+    if (!timerVideo.isConnected || timerVideo.paused || timerVideo.ended) {
+      timerBlocked = true;
+    }
+  } else if (!timerBlocked) {
+    // Live streams never end, and YouTube's muted home previews aren't watched.
+    const selector =
+      currentSiteId === "youtube"
+        ? "#movie_player video, #shorts-player video"
+        : "video";
+    timerVideo = timerSawRunning
+      ? Array.from(document.querySelectorAll(selector)).find(
+          (video) =>
+            !video.paused && !video.ended && Number.isFinite(video.duration),
+        ) || null
+      : null;
+    if (timerVideo) {
+      timerVideoLoop = timerVideo.loop;
+      timerVideo.loop = false;
+      timerVideoTime = timerVideo.currentTime;
+      timerWaiting = true;
+    } else {
+      timerBlocked = true;
+    }
+  }
+
+  let overlay = null;
+  if (remaining === null && isTimerOn()) overlay = "prompt";
+  else if (timerBlocked) overlay = "blocked";
+  setTimerOverlay(overlay);
+  if (overlay) {
+    pauseVideos();
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  }
+
+  const minutes = remaining === null ? null : Math.floor(remaining / 60000);
+  setTimerBadge(
+    minutes !== null &&
+      !timerBlocked &&
+      isFeatureEnabled(timerFeature("SHOW_REMAINING"))
+      ? `Time left: ${minutes} min`
+      : null,
+  );
+  if (minutes !== timerMinutes) {
+    timerMinutes = minutes;
+    if (currentSiteId === "youtube") {
+      applyDynamicRules();
+      updateObserverState();
+    }
+  }
+  // Tiles that stop fitting while you wait must hide without a DOM mutation.
+  if (shouldRunTimerVideoFilter()) {
+    filterVideosByRemainingTime(document, remaining);
+  }
+}
+
+TIMER_MEDIA_EVENTS.forEach((type) =>
+  document.addEventListener(type, onTimerMedia, true),
+);
+
 function init() {
   if (initialized) return;
   initialized = true;
 
   loadStateWithVersionReset((storedState) => {
     applyState(storedState);
+    loadTimer();
     if (!document.body) return;
     updateObserverState();
   });
@@ -545,6 +956,14 @@ document.addEventListener("yt-navigate-finish", () => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local") {
+    const change = changes[timerKey()];
+    if (change) {
+      timerSession = todaySession(change.newValue);
+      syncTimer();
+    }
+    return;
+  }
   if (area !== "sync") return;
   const hasRelevantChange =
     Object.prototype.hasOwnProperty.call(changes, "globalEnabled") ||
