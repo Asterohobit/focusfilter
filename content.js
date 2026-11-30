@@ -924,6 +924,10 @@ function syncTimer() {
       updateObserverState();
     }
   }
+  // Tiles that stop fitting while you wait must hide without a DOM mutation.
+  if (shouldRunTimerVideoFilter()) {
+    filterVideosByRemainingTime(document, remaining);
+  }
 }
 
 TIMER_MEDIA_EVENTS.forEach((type) =>
